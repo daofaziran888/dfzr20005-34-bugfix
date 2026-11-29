@@ -25,6 +25,16 @@ class BaseModuleService:
         Returns (ok, error_message)."""
         return True, ""
 
+    def derived_fields(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """返回只读派生字段（关联校验、快照等），默认不附加任何字段。"""
+        return {}
+
+    def present(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """把存储行转换成对外展示行：原字段 + 派生字段，不修改仓库里的原始数据。"""
+        row = dict(entry)
+        row.update(self.derived_fields(entry))
+        return row
+
     def list_entries(
         self,
         *,
@@ -74,7 +84,12 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        values: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
@@ -86,6 +101,13 @@ class BaseModuleService:
         if not ok:
             return None, msg
 
+        return self.apply_status(entry, action)
+
+    def apply_status(
+        self, entry: dict[str, Any], action: str,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """动作校验通过后落状态；派生结果统一保留同一套状态字段。"""
+        target = self.ACTION_RULES[action]
         entry["status"] = target
         entry["pending"] = target != self.STATUS_ORDER[-1]
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS

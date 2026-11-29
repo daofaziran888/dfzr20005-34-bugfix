@@ -29,3 +29,5 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 「重新关联」等动作携带的显式参数，例如新的关联采收批次。
+    values: dict[str, Any] = Field(default_factory=dict)

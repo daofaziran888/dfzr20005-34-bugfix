@@ -13,12 +13,27 @@ from app.services import service_for
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
+# 展示用的只读派生字段：可检索，但不写入仓库。
+EXTRA_LIST_FIELDS: dict[str, list[str]] = {
+    "filter_station": ["关联采收有效性", "实际采收批次", "获准领料重量", "领料桶号", "可否交浓缩", "需补办原因"],
+    "concentrate": ["过滤来源", "可开工", "实际采收批次", "获准领料重量", "领料桶号", "交接说明", "数据来源"],
+}
+
 
 def require_service(module: str):
     service = service_for(module)
     if service is None:
         raise HTTPException(status_code=404, detail=f"未知业务模块：{module}")
     return service
+
+
+def readable_fields(service) -> list[str]:
+    """可用于检索的字段：存储字段 + 领料结果 + 只读派生字段。"""
+    return [
+        *service.LIST_FIELDS,
+        *getattr(service, "INTERNAL_FIELDS", []),
+        *EXTRA_LIST_FIELDS.get(service.MODULE, []),
+    ]
 
 
 @router.get("/{module}", response_model=PageResult[dict])
@@ -31,14 +46,34 @@ def list_entries(
     size: int = Query(default=20, ge=1, le=200),
 ) -> PageResult[dict]:
     service = require_service(module)
+    allowed = set(readable_fields(service))
+    derived = set(EXTRA_LIST_FIELDS.get(service.MODULE, []))
     filters = {
         key: value.strip()
         for key, value in request.query_params.items()
-        if key in service.LIST_FIELDS and value.strip()
+        if key in allowed and value.strip()
     }
+    if any(field in derived for field in filters):
+        # 派生字段只能在展示行上过滤，先取全量再分页，避免分页前丢行。
+        items, _ = service.list_entries(
+            filters={k: v for k, v in filters.items() if k not in derived},
+            keyword=keyword, status=status, page=1, size=1_000_000)
+        presented = [service.present(item) for item in items]
+        presented = [
+            item for item in presented
+            if all(str(expected).casefold() in str(item.get(field, "")).casefold()
+                   for field, expected in filters.items())
+        ]
+        total = len(presented)
+        start = (page - 1) * size
+        return PageResult(
+            items=presented[start:start + size], total=total, page=page, size=size)
+
     items, total = service.list_entries(
         filters=filters, keyword=keyword, status=status, page=page, size=size)
-    return PageResult(items=items, total=total, page=page, size=size)
+    return PageResult(
+        items=[service.present(item) for item in items],
+        total=total, page=page, size=size)
 
 
 @router.get("/{module}/export")
@@ -49,20 +84,29 @@ def export_entries(
     status: str | None = Query(default=None),
 ) -> StreamingResponse:
     service = require_service(module)
+    allowed = set(readable_fields(service))
+    derived = set(EXTRA_LIST_FIELDS.get(service.MODULE, []))
     filters = {
         key: value.strip()
         for key, value in request.query_params.items()
-        if key in service.LIST_FIELDS and value.strip()
+        if key in allowed and value.strip()
     }
     items, _ = service.list_entries(
-        filters=filters, keyword=keyword, status=status, page=1, size=1_000_000)
+        filters={k: v for k, v in filters.items() if k not in derived},
+        keyword=keyword, status=status, page=1, size=1_000_000)
+    items = [service.present(item) for item in items]
+    items = [
+        item for item in items
+        if all(str(expected).casefold() in str(item.get(field, "")).casefold()
+               for field, expected in filters.items())
+    ]
+    columns = [*readable_fields(service), "status"]
     output = io.StringIO()
-    output.write("\ufeff")
+    output.write("﻿")
     writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["id", *service.LIST_FIELDS, "status"])
+    writer.writerow(["id", *columns])
     for item in items:
-        values = [item.get("id"), *(item.get(field, "") for field in service.LIST_FIELDS),
-                  item.get("status", "")]
+        values = [item.get("id"), *(item.get(field, "") for field in columns)]
         writer.writerow([
             "'" + str(value) if str(value or "").startswith(("=", "+", "-", "@")) else value
             for value in values
@@ -79,7 +123,7 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     entry = service.get_entry(entry_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
-    return entry
+    return service.present(entry)
 
 
 @router.post("/{module}", response_model=ActionResult)
@@ -88,11 +132,15 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     entry, missing = service.create_entry(payload.values)
     if missing:
         return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
-    return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
+    return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry and service.present(entry))
 
 
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
-    return ActionResult(ok=entry is not None, message=message, entry=entry)
+    entry, message = service.run_action(entry_id, payload.action.strip(), payload.values)
+    return ActionResult(
+        ok=entry is not None,
+        message=message,
+        entry=entry and service.present(entry),
+    )

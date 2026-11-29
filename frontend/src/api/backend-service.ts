@@ -29,12 +29,37 @@ export async function runAction(
   key: string,
   id: number,
   action: string,
+  values: Record<string, string> = {},
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({ action, values }),
   })
   return await response.json()
+}
+
+/** 读取可关联记录，用于登记表单里的真实批次选择。 */
+export async function listOptions(
+  key: string,
+  statuses: string[] = [],
+): Promise<EntryRow[]> {
+  const items: EntryRow[] = []
+  let page = 1
+  while (true) {
+    const query = new URLSearchParams({ page: String(page), size: '200' })
+    // 状态过滤在后端完成，避免分页取不全。
+    if (statuses.length === 1) query.set('status', statuses[0])
+    const response = await request(`/api/${key}?${query.toString()}`)
+    if (!response.ok) throw new Error('关联记录读取失败')
+    const payload: PageResult = await response.json()
+    const matched = payload.items.filter(
+      (row) => !statuses.length || statuses.includes(String(row.status)),
+    )
+    items.push(...matched)
+    if (!payload.items.length || page * payload.size >= payload.total) break
+    page += 1
+  }
+  return items
 }
 
 export async function downloadEntries(
